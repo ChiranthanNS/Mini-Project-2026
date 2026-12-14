@@ -139,7 +139,7 @@ class StatisticsEngine:
         ax.set_title("Event Distribution by Category", fontsize=14, weight="bold", pad=20, color="#111827")
         plt.tight_layout()
 
-        fig.savefig(output_path, format="png", bbox_inches="tight", dpi=300, facecolor="white")
+        fig.savefig(output_path, format="png", bbox_inches="tight", dpi=300, transparent=True)
         plt.close(fig)
 
         return output_path

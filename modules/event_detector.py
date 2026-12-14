@@ -25,6 +25,7 @@ _SECTION_HEADER_ONLY = re.compile(
     r"department\s+activities?|faculty\s+achievements?|student\s+achievements?|"
     r"students[\'\s]+achievements?|placement\s+success|seminars?|guest\s+lectures?|"
     r"competitions?|fdp\s*/?\s*certifications?|certifications?|"
+    r"industrial\s+visits?|technical\s+symposiums?|symposiums?|"
     r"technical\s+events?|about\s+department|about\s+us)\s*$",
     re.IGNORECASE,
 )
@@ -117,12 +118,62 @@ class EventDetector:
         Section-header-only blocks are skipped entirely.
         """
         events = []
+        current_section_header = ""
 
         for page in pages:
             page_num = page.get("page_number", 1)
             blocks = page.get("blocks", [])
 
-            for block in blocks:
+            # Merge header/metadata-only blocks (with no images) into the following
+            # body block on the same page when the next block doesn't start a new event.
+            merged_blocks = []
+            i = 0
+            while i < len(blocks):
+                blk = blocks[i]
+                text = blk.get("text", "").strip()
+                block_images = list(blk.get("images", []))
+
+                if not text:
+                    i += 1
+                    continue
+
+                if _SECTION_HEADER_ONLY.match(text):
+                    current_section_header = text
+                    i += 1
+                    continue
+
+                is_header_or_meta = (
+                    not block_images
+                    and (
+                        blk.get("type") == "heading"
+                        or bool(re.search(r"^(?:event|title|date|venue|organizer|department)\s*:", text, re.IGNORECASE | re.MULTILINE))
+                    )
+                )
+                if is_header_or_meta and i + 1 < len(blocks):
+                    next_blk = blocks[i + 1]
+                    next_text = next_blk.get("text", "").strip()
+                    next_is_new = bool(
+                        re.search(r"^(?:event(?:\s+name)?|title(?:\s+of\s+event)?)\s*:", next_text, re.IGNORECASE | re.MULTILINE)
+                    )
+                    if next_text and not _SECTION_HEADER_ONLY.match(next_text) and not next_is_new:
+                        merged_blocks.append({
+                            "text": text + "\n" + next_text,
+                            "images": list(next_blk.get("images", [])),
+                            "type": next_blk.get("type", "paragraph"),
+                            "section_header": current_section_header,
+                        })
+                        i += 2
+                        continue
+
+                merged_blocks.append({
+                    "text": text,
+                    "images": block_images,
+                    "type": blk.get("type", "paragraph"),
+                    "section_header": current_section_header,
+                })
+                i += 1
+
+            for block in merged_blocks:
                 text = block.get("text", "").strip()
                 block_images = block.get("images", [])
 
@@ -145,6 +196,7 @@ class EventDetector:
                     "images": list(block_images),  # own images, spatially bound
                     "source_file": filename,
                     "page_number": page_num,
+                    "section_header": block.get("section_header", ""),
                 })
 
         return events if events else None
@@ -446,16 +498,15 @@ class EventDetector:
         if not unassigned or not events:
             return
 
-        # Find events without any images
+        # Find events without any images; if all events already have images, do NOT dump
+        # leftover/unrelated images onto a single event.
         imageless_events = [e for e in events if not e["images"]]
         if not imageless_events:
-            # Give remaining to last event that has the fewest images
-            target = min(events, key=lambda e: len(e["images"]))
-            imageless_events = [target]
+            return
 
         for i, img in enumerate(unassigned):
             target_event = imageless_events[i % len(imageless_events)]
-            if img not in target_event["images"]:
+            if len(target_event["images"]) < 4 and img not in target_event["images"]:
                 target_event["images"].append(img)
 
     @classmethod

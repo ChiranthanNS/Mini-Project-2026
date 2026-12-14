@@ -26,7 +26,15 @@ class KeywordManager:
             copy.deepcopy(keywords) if keywords is not None else copy.deepcopy(DEFAULT_KEYWORDS)
         )
         self.colors: Dict[str, str] = dict(colors) if colors is not None else dict(CATEGORY_COLORS)
+        self._pattern_cache: Dict[str, list] = {}
         self._ensure_integrity()
+
+    def invalidate_pattern_cache(self, category: Optional[str] = None) -> None:
+        """Clear cached compiled phrase patterns for one or all categories."""
+        if category is None:
+            self._pattern_cache.clear()
+        else:
+            self._pattern_cache.pop(category, None)
 
     def _ensure_integrity(self) -> None:
         """Ensure all categories exist in the keywords and colors mapping."""
@@ -57,6 +65,7 @@ class KeywordManager:
             self.categories.remove(category_name)
             self.keywords.pop(category_name, None)
             self.colors.pop(category_name, None)
+            self.invalidate_pattern_cache(category_name)
             return True
         return False
 
@@ -90,7 +99,21 @@ class KeywordManager:
         clean_kw = keyword.strip().lower()
         if not clean_kw or category not in self.keywords:
             return False
-        self.keywords[category][clean_kw] = max(1, int(weight))
+        
+        # Validate and convert weight to integer
+        try:
+            weight_int = int(weight)
+        except (ValueError, TypeError):
+            raise TypeError(f"Weight must be an integer, got {type(weight).__name__}")
+        
+        # Validate weight range
+        if weight_int < 1:
+            raise ValueError("Weight must be at least 1")
+        if weight_int > 10:
+            raise ValueError("Weight must be at most 10")
+        
+        self.keywords[category][clean_kw] = weight_int
+        self.invalidate_pattern_cache(category)
         return True
 
     def remove_keyword(self, category: str, keyword: str) -> bool:
@@ -98,6 +121,7 @@ class KeywordManager:
         clean_kw = keyword.strip().lower()
         if category in self.keywords and clean_kw in self.keywords[category]:
             del self.keywords[category][clean_kw]
+            self.invalidate_pattern_cache(category)
             return True
         return False
 
@@ -134,21 +158,56 @@ class KeywordManager:
     # -------------------------------------------------------------------------
 
     def export_to_json(self) -> str:
-        """Serialise the current configuration to a JSON string."""
-        return json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
+        """
+        Serialise the current configuration to a JSON string with metadata.
+        
+        Returns JSON structure:
+        {
+            "categories": ["Workshop", "Hackathon", ...],
+            "keywords": {
+                "Workshop": {
+                    "hands-on workshop": {"weight": 5, "word_count": 3},
+                    "workshop": {"weight": 4, "word_count": 1},
+                    ...
+                },
+                ...
+            }
+        }
+        """
+        # Build enhanced keywords structure with metadata
+        keywords_with_metadata = {}
+        for category in self.categories:
+            keywords_with_metadata[category] = {}
+            for keyword, weight in self.keywords.get(category, {}).items():
+                # Count words in the keyword/phrase
+                word_count = len(keyword.split())
+                keywords_with_metadata[category][keyword] = {
+                    "weight": weight,
+                    "word_count": word_count
+                }
+        
+        output_data = {
+            "categories": self.categories,
+            "keywords": keywords_with_metadata
+        }
+        
+        return json.dumps(output_data, indent=2, ensure_ascii=False)
 
     def export_to_csv(self) -> bytes:
         """
-        Export keywords to CSV bytes.
-        Format: category,keyword,weight
+        Export keywords to CSV bytes with all metadata.
+        Format: category,keyword,weight,word_count
         One keyword per row; a header row is included.
+        Word count represents the number of words in the keyword phrase.
         """
         output = io.StringIO()
         writer = csv.writer(output)
-        writer.writerow(["category", "keyword", "weight"])
+        writer.writerow(["category", "keyword", "weight", "word_count"])
         for cat in self.categories:
             for kw, weight in self.keywords.get(cat, {}).items():
-                writer.writerow([cat, kw, weight])
+                # Calculate word count for the keyword phrase
+                word_count = len(kw.split())
+                writer.writerow([cat, kw, weight, word_count])
         return output.getvalue().encode("utf-8")
 
     @classmethod
@@ -243,7 +302,12 @@ class KeywordManager:
     def load_from_json(cls, json_str: str) -> "KeywordManager":
         """
         Parse a JSON configuration string and return a KeywordManager.
-        Expected format: the output of `KeywordManager.to_dict()`.
+        
+        Supports two formats:
+        1. New format (from export_to_json()):
+           {"categories": [...], "keywords": {cat: {kw: {"weight": int, "word_count": int}}}}
+        2. Legacy format (backward compatibility):
+           {"categories": [...], "keywords": {cat: {kw: int}}, "colors": {...}}
 
         Raises ValueError on malformed input.
         """
@@ -253,7 +317,7 @@ class KeywordManager:
             raise ValueError(f"Invalid JSON: {exc}") from exc
 
         if not isinstance(data, dict):
-            raise ValueError("JSON root must be an object with 'categories', 'keywords', 'colors' keys.")
+            raise ValueError("JSON root must be an object with 'categories', 'keywords' keys.")
 
         cats = data.get("categories")
         kws = data.get("keywords")
@@ -264,24 +328,38 @@ class KeywordManager:
         if not isinstance(kws, dict):
             raise ValueError("JSON must contain a 'keywords' object.")
 
-        # Validate and clamp weights
+        # Normalize keywords: handle both new format (with metadata) and legacy format (simple ints)
+        normalized_kws = {}
         for cat, kw_dict in kws.items():
             if isinstance(kw_dict, dict):
-                for kw, w in list(kw_dict.items()):
-                    try:
-                        kws[cat][kw] = max(1, min(10, int(w)))
-                    except (ValueError, TypeError):
-                        kws[cat][kw] = 3
+                normalized_kws[cat] = {}
+                for kw, w in kw_dict.items():
+                    # Check if w is a dict with metadata (new format) or a simple int (legacy)
+                    if isinstance(w, dict):
+                        # New format: {"weight": int, "word_count": int}
+                        try:
+                            weight = max(1, min(10, int(w.get("weight", 3))))
+                        except (ValueError, TypeError):
+                            weight = 3
+                        normalized_kws[cat][kw] = weight
+                    else:
+                        # Legacy format: simple int
+                        try:
+                            normalized_kws[cat][kw] = max(1, min(10, int(w)))
+                        except (ValueError, TypeError):
+                            normalized_kws[cat][kw] = 3
+            else:
+                normalized_kws[cat] = {}
 
         # Ensure 'Other' is present
         if "Other" not in cats:
             cats.append("Other")
-            kws["Other"] = copy.deepcopy(DEFAULT_KEYWORDS.get("Other", {}))
+            normalized_kws["Other"] = copy.deepcopy(DEFAULT_KEYWORDS.get("Other", {}))
             if isinstance(clrs, dict):
                 clrs["Other"] = CATEGORY_COLORS.get("Other", "#6B7280")
 
         return cls(
             categories=cats,
-            keywords=kws,
+            keywords=normalized_kws,
             colors=clrs if isinstance(clrs, dict) else None,
         )

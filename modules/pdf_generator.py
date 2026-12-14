@@ -81,12 +81,13 @@ def _fit_dims(w: float, h: float, max_w: float, max_h: float) -> Tuple[float, fl
 class CategoryHeaderFlowable(Flowable):
     """Reference-style double-ruled category header with optional logo and centered title."""
 
-    def __init__(self, title: str, width: float = CONTENT_W, logo_path: Optional[str] = None):
+    def __init__(self, title: str, width: float = CONTENT_W, logo_path: Optional[str] = None, primary_color: str = "#156082"):
         super().__init__()
         self.title = title.upper()
         self.width = width
         self.height = 66.0
         self.logo_path = logo_path if (logo_path and Path(logo_path).exists()) else None
+        self.primary_color = primary_color
 
     def wrap(self, availWidth, availHeight):
         return self.width, self.height
@@ -95,10 +96,14 @@ class CategoryHeaderFlowable(Flowable):
         c = self.canv
         c.saveState()
 
-        # Top double rules & bottom rule
+        # Subtle warm neutral background matching Page 1 (#EBE8E7)
         rule_x0 = 10.0
         rule_x1 = self.width - 10.0
-        c.setStrokeColorRGB(0.1176, 0.1098, 0.1098)
+        c.setFillColor(colors.HexColor("#EBE8E7"))
+        c.rect(rule_x0, 4.0, rule_x1 - rule_x0, self.height - 9.5, fill=1, stroke=0)
+
+        # Top double rules & bottom rule in reference teal-blue (#156082)
+        c.setStrokeColor(colors.HexColor(self.primary_color))
         c.setLineWidth(2.25)
         c.line(rule_x0, self.height - 2.0, rule_x1, self.height - 2.0)
         c.setLineWidth(1.50)
@@ -121,10 +126,10 @@ class CategoryHeaderFlowable(Flowable):
             except Exception:
                 pass
 
-        # Centered category heading
-        c.setFillColorRGB(0, 0, 0)
+        # Centered category heading in reference theme color
+        c.setFillColor(colors.HexColor(self.primary_color))
         font_size = 22 if len(self.title) <= 22 else 18
-        c.setFont(FONT_REG, font_size)
+        c.setFont(FONT_BOLD, font_size)
         c.drawCentredString(self.width / 2.0, 23.0, self.title)
         c.restoreState()
 
@@ -171,14 +176,20 @@ class OrnateEventCard(Flowable):
 
         # Scale images down proportionally if card exceeds single-page height
         if total_h > self.max_height and self.img_rows and self.imgs_h > 0:
-            avail_img_h = max(60.0, self.max_height - (self.pad_top + self.ph + gap + self.pad_bot))
-            scale = avail_img_h / self.imgs_h
-            self.img_rows = [
-                [(p, dw * scale, dh * scale) for p, dw, dh in row]
-                for row in self.img_rows
-            ]
-            self.imgs_h = avail_img_h
-            total_h = self.pad_top + self.ph + gap + self.imgs_h + self.pad_bot
+            total_row_gaps = self.row_gap * max(0, len(self.img_rows) - 1)
+            avail_img_h = max(
+                40.0,
+                self.max_height - (self.pad_top + self.ph + gap + self.pad_bot + total_row_gaps),
+            )
+            pure_imgs_h = sum(max(d[2] for d in r) for r in self.img_rows)
+            if pure_imgs_h > 0:
+                scale = min(1.0, avail_img_h / pure_imgs_h)
+                self.img_rows = [
+                    [(p, dw * scale, dh * scale) for p, dw, dh in row]
+                    for row in self.img_rows
+                ]
+                self.imgs_h = pure_imgs_h * scale + total_row_gaps
+                total_h = self.pad_top + self.ph + gap + self.imgs_h + self.pad_bot
 
         self.height = total_h
 
@@ -268,6 +279,8 @@ class NumberedCanvas(canvas.Canvas):
         self._saved_page_states = []
         self.header_text = "Department Event Newsletter"
         self.footer_dept = "Academic Newsletter"
+        self.page_offset = 0
+        self.skip_first_page_footer = True
 
     def showPage(self):
         self._saved_page_states.append(dict(self.__dict__))
@@ -277,12 +290,12 @@ class NumberedCanvas(canvas.Canvas):
         num_pages = len(self._saved_page_states)
         for state in self._saved_page_states:
             self.__dict__.update(state)
-            self.draw_page_decorations(num_pages)
+            self.draw_page_decorations(num_pages + self.page_offset)
             super().showPage()
         super().save()
 
     def draw_page_decorations(self, total_pages: int):
-        if self._pageNumber == 1:
+        if self.skip_first_page_footer and self._pageNumber == 1:
             return
 
         self.saveState()
@@ -291,7 +304,7 @@ class NumberedCanvas(canvas.Canvas):
 
         margin = MARGIN_X
         footer_dept = getattr(self, "footer_dept", "Academic Newsletter")
-        page_str = f"Page {self._pageNumber} of {total_pages}"
+        page_str = f"Page {self._pageNumber + self.page_offset} of {total_pages}"
         self.drawString(margin, 16, footer_dept)
         self.drawRightString(PAGE_W - margin, 16, page_str)
         self.restoreState()
@@ -305,6 +318,228 @@ class PDFNewsletterGenerator:
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
         self.styles = getSampleStyleSheet()
         self._init_custom_styles()
+        self.logo_error = None
+        self._logo_cache: Dict[str, Path] = {}
+
+    def _validate_logo(self, logo_path: Optional[str]) -> Optional[Path]:
+        """
+        Validate uploaded logo file.
+        
+        Checks:
+        - Format: PNG, JPG, or JPEG
+        - File size: < 5MB
+        - Dimensions: >= 200x200 pixels
+        
+        Args:
+            logo_path: Path to logo file (can be None or string)
+            
+        Returns:
+            Path object if valid, None if invalid or not provided
+            
+        Side effects:
+            Sets self.logo_error with error message if validation fails
+        """
+        self.logo_error = None
+        
+        # Return None if no logo provided
+        if not logo_path:
+            return None
+
+        cache_key = str(logo_path)
+        if cache_key in self._logo_cache and self._logo_cache[cache_key].exists():
+            return self._logo_cache[cache_key]
+        
+        try:
+            # Convert to Path object
+            logo_file = Path(logo_path)
+            
+            # Check if file exists
+            if not logo_file.exists():
+                self.logo_error = "Logo file does not exist"
+                return None
+            
+            # Check file format (case-insensitive)
+            valid_extensions = {'.png', '.jpg', '.jpeg'}
+            file_ext = logo_file.suffix.lower()
+            if file_ext not in valid_extensions:
+                self.logo_error = f"Invalid logo format. Must be PNG, JPG, or JPEG (got {file_ext})"
+                return None
+            
+            # Check file size (< 5MB = 5 * 1024 * 1024 bytes)
+            max_size = 5 * 1024 * 1024
+            file_size = logo_file.stat().st_size
+            if file_size >= max_size:
+                file_size_mb = file_size / (1024 * 1024)
+                self.logo_error = f"Logo file too large: {file_size_mb:.2f}MB (max 5MB)"
+                return None
+            
+            # Check dimensions using PIL and auto-resize if > 1000px
+            try:
+                with PILImage.open(logo_file) as img:
+                    width, height = img.size
+                    
+                    if width < 200 or height < 200:
+                        self.logo_error = f"Logo dimensions too small: {width}x{height} (minimum 200x200)"
+                        return None
+
+                    if width > 1000 or height > 1000:
+                        resized = img.copy()
+                        resized.thumbnail((1000, 1000), PILImage.Resampling.LANCZOS)
+                        resized_path = self.output_path.parent / f"resized_{logo_file.name}"
+                        resized.save(resized_path)
+                        logo_file = resized_path
+            except Exception as e:
+                self.logo_error = f"Failed to read logo image: {str(e)}"
+                return None
+            
+            # All validations passed
+            self._logo_cache[cache_key] = logo_file
+            return logo_file
+            
+        except Exception as e:
+            self.logo_error = f"Logo validation error: {str(e)}"
+            return None
+
+    def _get_proportional_dimensions(
+        self, orig_width: float, orig_height: float, max_w: float, max_h: float
+    ) -> Tuple[float, float]:
+        """
+        Calculate proportional dimensions to fit image within max_w x max_h while preserving aspect ratio.
+        
+        Args:
+            orig_width: Original image width
+            orig_height: Original image height
+            max_w: Maximum allowed width
+            max_h: Maximum allowed height
+            
+        Returns:
+            Tuple of (width, height) that fits within constraints while maintaining aspect ratio
+        """
+        if orig_width <= 0 or orig_height <= 0:
+            return max_w, max_h
+        
+        # Calculate scale factor to fit within both dimensions
+        scale = min(max_w / float(orig_width), max_h / float(orig_height))
+        
+        return orig_width * scale, orig_height * scale
+
+    def _build_fixed_first_page(self, c: canvas.Canvas, settings: Dict, page_width: float, page_height: float) -> None:
+        """
+        Render cover page with absolute positioning matching reference newsletter layout.
+        
+        Layout coordinates (from bottom):
+        - Logo: (center_x, 650), max width 180pt, max height 120pt
+        - Institution name: (center_x, 580), 20pt Helvetica-Bold
+        - Horizontal divider: y=560, width=400pt, 2pt thickness
+        - Report title: (center_x, 520), 26pt Helvetica-Bold
+        - Volume/Issue: (center_x, 490), 14pt Helvetica
+        - Metadata table: starting at y=420, 4 rows with borders
+        - Compilation date: (center_x, 50), 11pt Helvetica-Oblique
+        
+        Args:
+            c: ReportLab Canvas object
+            settings: Dictionary containing institution_name, department_name, report_title,
+                     volume_issue, reporting_period, logo_path, primary_color, secondary_color,
+                     total_events
+            page_width: Page width in points
+            page_height: Page height in points
+        
+        Validates: Requirements 1.1, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8
+        """
+        center_x = page_width / 2
+        
+        # Logo rendering
+        logo_path = settings.get("logo_path")
+        if logo_path:
+            validated_logo = self._validate_logo(logo_path)
+            if validated_logo and validated_logo.exists():
+                try:
+                    # Load image to get original dimensions
+                    with PILImage.open(validated_logo) as img:
+                        orig_w, orig_h = img.size
+                    
+                    # Calculate proportional dimensions (max 180x120)
+                    logo_w, logo_h = self._get_proportional_dimensions(orig_w, orig_h, 180, 120)
+                    
+                    # Draw logo centered at y=650
+                    c.drawImage(str(validated_logo), center_x - logo_w/2, 650, width=logo_w, height=logo_h)
+                except Exception as e:
+                    # Fallback: logo validation or loading failed, skip rendering
+                    pass
+        
+        # Institution name (uppercase, centered, 20pt Helvetica-Bold)
+        institution_name = settings.get("institution_name", "")
+        if institution_name:
+            c.setFont("Helvetica-Bold", 20)
+            c.drawCentredString(center_x, 580, institution_name.upper())
+        
+        # Horizontal divider (y=560, width=400pt, 2pt thickness)
+        divider_width = 400
+        secondary_color = settings.get("secondary_color", "#D97706")
+        c.setStrokeColor(colors.HexColor(secondary_color))
+        c.setLineWidth(2)
+        c.line(center_x - divider_width/2, 560, center_x + divider_width/2, 560)
+        
+        # Report title (bold, uppercase, centered, 26pt)
+        report_title = settings.get("report_title", "Department Event Newsletter")
+        c.setFont("Helvetica-Bold", 26)
+        c.drawCentredString(center_x, 520, report_title.upper())
+        
+        # Volume/Issue (centered, 14pt Helvetica)
+        volume_issue = settings.get("volume_issue", "")
+        if volume_issue:
+            c.setFont("Helvetica", 14)
+            c.drawCentredString(center_x, 490, volume_issue)
+        
+        # Metadata table (starting at y=420)
+        # Table structure: 4 rows with label and value columns
+        table_data = [
+            ["Department:", settings.get("department_name", "")],
+            ["Reporting Period:", settings.get("reporting_period", "")],
+            ["Total Events:", f"{settings.get('total_events', 0)} Events"],
+            ["Compilation Date:", datetime.now().strftime("%B %d, %Y")]
+        ]
+        
+        table_y_start = 420
+        row_height = 25
+        col_widths = [160, 240]
+        table_width = sum(col_widths)
+        table_x_start = center_x - table_width / 2
+        
+        # Draw table with borders
+        c.setStrokeColor(colors.grey)
+        c.setLineWidth(0.5)
+        
+        for row_idx, (label, value) in enumerate(table_data):
+            y = table_y_start - (row_idx * row_height)
+            
+            # Draw cell borders
+            # Left column (label)
+            c.rect(table_x_start, y - row_height, col_widths[0], row_height)
+            # Right column (value)
+            c.rect(table_x_start + col_widths[0], y - row_height, col_widths[1], row_height)
+            
+            # Alternating row backgrounds (light grey for even rows)
+            if row_idx % 2 == 0:
+                c.setFillColor(colors.HexColor("#F9FAFB"))
+                c.rect(table_x_start, y - row_height, table_width, row_height, fill=1, stroke=0)
+                c.setStrokeColor(colors.grey)
+            
+            # Draw text in cells
+            # Label (bold, left-aligned with padding)
+            c.setFillColor(colors.black)
+            c.setFont("Helvetica-Bold", 11)
+            c.drawString(table_x_start + 10, y - 15, label)
+            
+            # Value (regular, left-aligned with padding)
+            c.setFont("Helvetica", 11)
+            c.drawString(table_x_start + col_widths[0] + 10, y - 15, value)
+        
+        # Compilation date footer (centered, italic, 11pt)
+        c.setFillColor(colors.grey)
+        c.setFont("Helvetica-Oblique", 11)
+        compilation_text = f"Compiled on {datetime.now().strftime('%B %d, %Y')}"
+        c.drawCentredString(center_x, 50, compilation_text)
 
     def _init_custom_styles(self):
         """Create typography styles matching the reference Georgia formatting."""
@@ -431,8 +666,14 @@ class PDFNewsletterGenerator:
         color_map: Optional[Dict] = None,
     ) -> Path:
         """Build and write the PDF document based on final approved events state."""
+        from config import ASSETS_DIR
+        default_cover_pdf = ASSETS_DIR / "default_cover_page.pdf"
+        use_default_cover = bool(report_settings.get("use_default_cover", True)) and default_cover_pdf.exists()
+
+        build_target = self.output_path.with_suffix(".body_tmp.pdf") if use_default_cover else self.output_path
+
         doc = SimpleDocTemplate(
-            str(self.output_path),
+            str(build_target),
             pagesize=(PAGE_W, PAGE_H),
             leftMargin=MARGIN_X,
             rightMargin=MARGIN_X,
@@ -443,74 +684,34 @@ class PDFNewsletterGenerator:
         flowables = []
 
         # ----------------------------------------------------
-        # 1. COVER PAGE
+        # 1. COVER PAGE (rendered via onFirstPage callback, or prepended from default_cover_page.pdf)
         # ----------------------------------------------------
+        # Extract settings for first page callback
         inst_name = report_settings.get("institution_name", "Institution")
         dept_name = report_settings.get("department_name", "Department")
         report_title = report_settings.get("report_title", "Department Event Newsletter")
-        subtitle = report_settings.get("subtitle", "")
         academic_year = report_settings.get("academic_year", "")
         reporting_period = report_settings.get("reporting_period", "")
         logo_path = report_settings.get("logo_path")
         primary_color = report_settings.get("primary_color", "#1E3A8A")
         secondary_color = report_settings.get("secondary_color", "#D97706")
-
-        flowables.append(Spacer(1, 20))
-
-        if logo_path and Path(logo_path).exists():
-            try:
-                with PILImage.open(logo_path) as pimg:
-                    orig_w, orig_h = pimg.size
-                w, h = ImageProcessor.get_proportional_dimensions(orig_w, orig_h, 140, 100)
-                rl_logo = RLImage(str(logo_path), width=w, height=h)
-                rl_logo.hAlign = "CENTER"
-                flowables.append(rl_logo)
-                flowables.append(Spacer(1, 15))
-            except Exception:
-                pass
-
-        flowables.append(Paragraph(_xml_escape(inst_name.upper()), self.styles["CoverInst"]))
-        flowables.append(Paragraph(_xml_escape(dept_name), self.styles["CoverDept"]))
-        flowables.append(HRFlowable(width="80%", thickness=2, color=colors.HexColor(secondary_color), spaceAfter=25))
-        flowables.append(Paragraph(_xml_escape(report_title.upper()), self.styles["CoverTitle"]))
-        if subtitle:
-            flowables.append(Paragraph(_xml_escape(subtitle), self.styles["CoverSubtitle"]))
-        else:
-            flowables.append(Spacer(1, 15))
-
-        meta_data = [
-            [
-                Paragraph("<b>Academic Year:</b>", self.styles["EventMetaText"]),
-                Paragraph(_xml_escape(academic_year), self.styles["EventMetaText"]),
-            ],
-            [
-                Paragraph("<b>Reporting Period:</b>", self.styles["EventMetaText"]),
-                Paragraph(_xml_escape(reporting_period), self.styles["EventMetaText"]),
-            ],
-            [
-                Paragraph("<b>Total Events Documented:</b>", self.styles["EventMetaText"]),
-                Paragraph(f"<b>{len(events)} Events</b>", self.styles["EventMetaText"]),
-            ],
-            [
-                Paragraph("<b>Date of Compilation:</b>", self.styles["EventMetaText"]),
-                Paragraph(datetime.now().strftime("%B %d, %Y"), self.styles["EventMetaText"]),
-            ],
-        ]
-        meta_table = Table(meta_data, colWidths=[160, 220])
-        meta_table.setStyle(
-            TableStyle([
-                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
-                ("BOX", (0, 0), (-1, -1), 1, colors.HexColor("#CBD5E1")),
-                ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
-                ("TOPPADDING", (0, 0), (-1, -1), 6),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-                ("LEFTPADDING", (0, 0), (-1, -1), 12),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 12),
-            ])
-        )
-        meta_table.hAlign = "CENTER"
-        flowables.append(meta_table)
-        flowables.append(PageBreak())
+        
+        # Prepare settings for _build_fixed_first_page
+        first_page_settings = {
+            "institution_name": inst_name,
+            "department_name": dept_name,
+            "report_title": report_title,
+            "volume_issue": report_settings.get("volume_issue", ""),
+            "reporting_period": report_settings.get("reporting_period", ""),
+            "logo_path": logo_path,
+            "primary_color": primary_color,
+            "secondary_color": secondary_color,
+            "total_events": len(events),
+        }
+        
+        # Add page break only when ReportLab renders the cover page itself
+        if not use_default_cover:
+            flowables.append(PageBreak())
 
         # ----------------------------------------------------
         # 2. EXECUTIVE SUMMARY & STATISTICS PAGE
@@ -519,7 +720,7 @@ class PDFNewsletterGenerator:
         flowables.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor(primary_color), spaceAfter=15))
 
         summary_p = (
-            f"This newsletter provides a structured compilation of <b>{len(events)} events</b> conducted during the "
+            f"This newsletter provides a structured compilation of <b>{len(events)} Events</b> conducted during the "
             f"academic session {_xml_escape(academic_year)} ({_xml_escape(reporting_period)}). All events have been categorized and verified "
             "to reflect departmental contributions across co-curricular, technical, and community outreach domains."
         )
@@ -584,22 +785,48 @@ class PDFNewsletterGenerator:
                 continue
 
             flowables.append(PageBreak())
-            flowables.append(CategoryHeaderFlowable(cat, width=CONTENT_W, logo_path=logo_path))
+            flowables.append(CategoryHeaderFlowable(cat, width=CONTENT_W, logo_path=logo_path, primary_color=primary_color))
             flowables.append(Spacer(1, 10))
 
             for ev in cat_events:
-                photos = [p for p in ev.get("images", []) if Path(p).exists()]
+                photos = [p for p in ev.get("images", []) if Path(p).exists()][:6]
                 para = self._build_event_paragraph(ev)
                 card = OrnateEventCard(para, photos, width=CONTENT_W, max_height=690.0)
                 flowables.append(card)
                 flowables.append(Spacer(1, 10))
 
+        def _draw_theme_background(canvas_obj):
+            """Draw the reference warm off-white (#EBE8E7) background and subtle border frame."""
+            canvas_obj.saveState()
+            canvas_obj.setFillColor(colors.HexColor("#EBE8E7"))
+            canvas_obj.rect(0, 0, PAGE_W, PAGE_H, fill=1, stroke=0)
+            canvas_obj.setStrokeColor(colors.HexColor("#156082"))
+            canvas_obj.setLineWidth(1.5)
+            canvas_obj.rect(18, 18, PAGE_W - 36, PAGE_H - 36, fill=0, stroke=1)
+            canvas_obj.restoreState()
+
         def on_first_page(canvas_obj, doc_obj):
-            pass
+            if use_default_cover:
+                _draw_theme_background(canvas_obj)
+                canvas_obj.header_text = f"{inst_name} — {report_title}"
+                canvas_obj.footer_dept = dept_name
+                canvas_obj.page_offset = 1
+                canvas_obj.skip_first_page_footer = False
+            else:
+                self._build_fixed_first_page(
+                    canvas_obj,
+                    first_page_settings,
+                    PAGE_W,
+                    PAGE_H,
+                )
 
         def on_later_pages(canvas_obj, doc_obj):
+            _draw_theme_background(canvas_obj)
             canvas_obj.header_text = f"{inst_name} — {report_title}"
             canvas_obj.footer_dept = dept_name
+            if use_default_cover:
+                canvas_obj.page_offset = 1
+                canvas_obj.skip_first_page_footer = False
 
         doc.build(
             flowables,
@@ -607,6 +834,24 @@ class PDFNewsletterGenerator:
             onFirstPage=on_first_page,
             onLaterPages=on_later_pages,
         )
+
+        if use_default_cover:
+            import pymupdf as fitz
+            cover_doc = fitz.open(str(default_cover_pdf))
+            body_doc = fitz.open(str(build_target))
+            merged_doc = fitz.open()
+            # Scale Page 1 to exact PAGE_W x PAGE_H so all pages have identical dimensions
+            cover_page = merged_doc.new_page(width=PAGE_W, height=PAGE_H)
+            cover_page.show_pdf_page(fitz.Rect(0, 0, PAGE_W, PAGE_H), cover_doc, 0)
+            merged_doc.insert_pdf(body_doc)
+            cover_doc.close()
+            body_doc.close()
+            merged_doc.save(str(self.output_path))
+            merged_doc.close()
+            try:
+                build_target.unlink()
+            except Exception:
+                pass
 
         return self.output_path
 

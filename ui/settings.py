@@ -1,21 +1,310 @@
 """
 Report Settings & Final Validation Page.
-Three tabs:
+Four tabs:
   1. Publication Details — institution, department, title, logo
   2. Custom Keywords    — upload CSV/JSON to override classification engine
   3. Appearance         — primary/secondary colour pickers with preview
+  4. First Page Configuration — institution branding for professional cover page
 """
 
 from pathlib import Path
 from typing import Callable, Dict, List
+import base64
 import streamlit as st
 from PIL import Image
+from reportlab.lib.pagesizes import letter
+from reportlab.pdfgen import canvas as pdf_canvas
 
 from config import DEFAULT_REPORT_SETTINGS
 from modules.image_processor import ImageProcessor
 from modules.keyword_manager import KeywordManager
 from modules.classifier import EventClassifier
 from modules.security import html_escape
+from modules.pdf_generator import PDFNewsletterGenerator
+
+
+def render_first_page_settings():
+    """
+    Render first page configuration form with institution branding inputs.
+    
+    Creates a Streamlit form with:
+    - institution_name (auto-uppercase)
+    - department_name
+    - report_title
+    - volume_issue
+    - reporting_period
+    - logo_upload (PNG/JPG/JPEG, max 5MB)
+    
+    All values are stored in st.session_state['first_page_config'].
+    
+    Validates: Requirements 5.1, 5.2, 5.3, 5.4
+    """
+    st.markdown("#### First Page Configuration")
+    st.markdown(
+        "<p style='color:#64748B;font-size:0.88rem;'>By default, the exact first page from "
+        "<b>Newsletter Volume-3, Issue-2.pdf</b> is used as your output cover sheet with no changes.</p>",
+        unsafe_allow_html=True,
+    )
+
+    if "report_settings" in st.session_state:
+        use_default_cover = st.checkbox(
+            "Use Default First Page (Newsletter Volume-3, Issue-2 — No Changes)",
+            value=st.session_state.report_settings.get("use_default_cover", True),
+            key="use_default_cover_checkbox",
+            help="Uncheck only if you want to generate a custom cover page using the form below.",
+        )
+        st.session_state.report_settings["use_default_cover"] = use_default_cover
+    
+    # Initialize first_page_config in session state if not present
+    if "first_page_config" not in st.session_state:
+        st.session_state.first_page_config = {
+            "institution_name": "VIDYAVARDHAKA COLLEGE OF ENGINEERING",
+            "department_name": "Department of Computer Science & Engineering",
+            "report_title": "Department Event Newsletter",
+            "volume_issue": "Volume 3, Issue 2",
+            "reporting_period": "June 2026 – September 2026",
+            "logo_path": None,
+        }
+    
+    current_config = st.session_state.first_page_config
+    
+    with st.form("first_page_config_form"):
+        # Institution name (auto-uppercase)
+        institution_name = st.text_input(
+            "Institution Name *",
+            value=current_config.get("institution_name", ""),
+            help="Will be displayed in uppercase on the cover page",
+            placeholder="e.g., Vidyavardhaka College of Engineering"
+        )
+        
+        # Department name
+        department_name = st.text_input(
+            "Department Name *",
+            value=current_config.get("department_name", ""),
+            placeholder="e.g., Department of Computer Science & Engineering"
+        )
+        
+        # Report title
+        report_title = st.text_input(
+            "Report Title *",
+            value=current_config.get("report_title", "Department Event Newsletter"),
+            placeholder="Department Event Newsletter"
+        )
+        
+        # Volume/Issue
+        volume_issue = st.text_input(
+            "Volume/Issue",
+            value=current_config.get("volume_issue", ""),
+            placeholder="e.g., Volume 3, Issue 2"
+        )
+        
+        # Reporting period
+        reporting_period = st.text_input(
+            "Reporting Period",
+            value=current_config.get("reporting_period", ""),
+            placeholder="e.g., June 2026 – September 2026"
+        )
+        
+        st.markdown("**College Logo**")
+        
+        # Show current logo if exists
+        existing_logo = current_config.get("logo_path")
+        if existing_logo and Path(existing_logo).exists():
+            try:
+                st.image(str(existing_logo), width=120, caption="Current logo")
+            except Exception:
+                st.caption("⚠️ Current logo cannot be displayed")
+        
+        # Logo uploader
+        logo_file = st.file_uploader(
+            "Upload College Logo (PNG, JPG, JPEG, max 5MB)",
+            type=["png", "jpg", "jpeg"],
+            help="Recommended minimum dimensions: 200x200 pixels",
+            key="first_page_logo_uploader"
+        )
+        
+        # Form submit buttons
+        col_save, col_preview = st.columns(2)
+        with col_save:
+            submitted = st.form_submit_button(
+                "💾 Save First Page Settings",
+                type="primary",
+                use_container_width=True
+            )
+        with col_preview:
+            preview_clicked = st.form_submit_button(
+                "👁️ Preview First Page",
+                use_container_width=True
+            )
+        
+        if submitted:
+            # Validate required fields
+            if not institution_name.strip():
+                st.error("❌ Institution Name is required")
+                return
+            
+            if not department_name.strip():
+                st.error("❌ Department Name is required")
+                return
+            
+            if not report_title.strip():
+                st.error("❌ Report Title is required")
+                return
+            
+            # Validate and save logo if uploaded
+            logo_path_to_save = existing_logo
+            if logo_file is not None:
+                # Validate file size (max 5MB)
+                file_size_mb = len(logo_file.getvalue()) / (1024 * 1024)
+                if file_size_mb > 5:
+                    st.error(f"❌ Logo file is {file_size_mb:.1f}MB. Maximum size is 5MB.")
+                    return
+                
+                # Validate image format and dimensions
+                try:
+                    img = Image.open(logo_file)
+                    width, height = img.size
+                    
+                    # Check minimum dimensions (200x200)
+                    if width < 200 or height < 200:
+                        st.error(f"❌ Logo dimensions ({width}x{height}) are too small. Minimum 200x200 pixels required.")
+                        return
+                    
+                    # Save logo to temp directory
+                    if "session_temp_dir" in st.session_state:
+                        logos_dir = st.session_state.session_temp_dir / "logos"
+                        logos_dir.mkdir(parents=True, exist_ok=True)
+                        
+                        logo_filename = f"first_page_logo{Path(logo_file.name).suffix}"
+                        logo_save_path = logos_dir / logo_filename
+                        
+                        # Save the image
+                        with open(logo_save_path, "wb") as f:
+                            f.write(logo_file.getvalue())
+                        
+                        logo_path_to_save = str(logo_save_path)
+                        st.success(f"✓ Logo uploaded successfully ({width}x{height} pixels)")
+                    else:
+                        st.warning("⚠️ Session temp directory not available. Logo not saved.")
+                        
+                except Exception as e:
+                    st.error(f"❌ Invalid image file: {str(e)}")
+                    return
+            
+            # Update session state with auto-uppercase for institution name
+            st.session_state.first_page_config = {
+                "institution_name": institution_name.strip().upper(),  # Auto-uppercase
+                "department_name": department_name.strip(),
+                "report_title": report_title.strip(),
+                "volume_issue": volume_issue.strip(),
+                "reporting_period": reporting_period.strip(),
+                "logo_path": logo_path_to_save,
+            }
+            
+            st.success("✅ First page settings saved successfully!")
+            st.rerun()
+        
+        if preview_clicked:
+            # Validate required fields before preview
+            if not institution_name.strip():
+                st.error("❌ Institution Name is required for preview")
+                return
+            
+            if not department_name.strip():
+                st.error("❌ Department Name is required for preview")
+                return
+            
+            if not report_title.strip():
+                st.error("❌ Report Title is required for preview")
+                return
+            
+            # Handle logo for preview
+            logo_path_to_preview = existing_logo
+            if logo_file is not None:
+                # Validate file size (max 5MB)
+                file_size_mb = len(logo_file.getvalue()) / (1024 * 1024)
+                if file_size_mb > 5:
+                    st.error(f"❌ Logo file is {file_size_mb:.1f}MB. Maximum size is 5MB.")
+                    return
+                
+                # Validate image format and dimensions
+                try:
+                    img = Image.open(logo_file)
+                    width, height = img.size
+                    
+                    # Check minimum dimensions (200x200)
+                    if width < 200 or height < 200:
+                        st.error(f"❌ Logo dimensions ({width}x{height}) are too small. Minimum 200x200 pixels required.")
+                        return
+                    
+                    # Save logo to temp directory for preview
+                    if "session_temp_dir" in st.session_state:
+                        logos_dir = st.session_state.session_temp_dir / "logos"
+                        logos_dir.mkdir(parents=True, exist_ok=True)
+                        
+                        logo_filename = f"preview_logo{Path(logo_file.name).suffix}"
+                        logo_save_path = logos_dir / logo_filename
+                        
+                        # Save the image
+                        with open(logo_save_path, "wb") as f:
+                            f.write(logo_file.getvalue())
+                        
+                        logo_path_to_preview = str(logo_save_path)
+                    else:
+                        st.warning("⚠️ Session temp directory not available.")
+                        
+                except Exception as e:
+                    st.error(f"❌ Invalid image file: {str(e)}")
+                    return
+            
+            # Generate preview PDF
+            try:
+                temp_dir = st.session_state.get("session_temp_dir", Path("."))
+                preview_pdf_path = temp_dir / "first_page_preview.pdf"
+                
+                # Create settings dict for preview
+                preview_settings = {
+                    "institution_name": institution_name.strip().upper(),
+                    "department_name": department_name.strip(),
+                    "report_title": report_title.strip(),
+                    "volume_issue": volume_issue.strip(),
+                    "reporting_period": reporting_period.strip(),
+                    "logo_path": logo_path_to_preview,
+                    "primary_color": st.session_state.report_settings.get("primary_color", "#1E3A8A"),
+                    "secondary_color": st.session_state.report_settings.get("secondary_color", "#D97706"),
+                    "total_events": len(st.session_state.get("events", [])),
+                }
+                
+                # Create single-page PDF using _build_fixed_first_page
+                pdf_generator = PDFNewsletterGenerator(preview_pdf_path)
+                
+                # Create a canvas for single page
+                c = pdf_canvas.Canvas(str(preview_pdf_path), pagesize=letter)
+                page_width, page_height = letter
+                
+                # Render the first page
+                pdf_generator._build_fixed_first_page(c, preview_settings, page_width, page_height)
+                c.save()
+                
+                # Convert PDF to base64 for display
+                with open(preview_pdf_path, "rb") as pdf_file:
+                    pdf_bytes = pdf_file.read()
+                    pdf_base64 = base64.b64encode(pdf_bytes).decode('utf-8')
+                
+                # Display in iframe below the form
+                st.markdown("### 📄 First Page Preview")
+                st.markdown(
+                    f'<iframe src="data:application/pdf;base64,{pdf_base64}" '
+                    f'width="100%" height="800" type="application/pdf"></iframe>',
+                    unsafe_allow_html=True
+                )
+                
+                st.success("✅ Preview generated successfully!")
+                
+            except Exception as e:
+                st.error(f"❌ Failed to generate preview: {str(e)}")
+                import traceback
+                st.code(traceback.format_exc())
 
 
 def render_settings_page(
@@ -24,7 +313,7 @@ def render_settings_page(
     on_generate_pdf_callback: Callable[[Dict], None],
     on_back_to_dashboard_callback: Callable[[], None],
 ):
-    """Render Report Settings with three tabs and final pre-flight validation."""
+    """Render Report Settings with four tabs and final pre-flight validation."""
 
     st.markdown(
         """
@@ -72,11 +361,12 @@ def render_settings_page(
 
     st.divider()
 
-    # ── Three Tabs ──────────────────────────────────────────────────────────
-    tab_pub, tab_kw, tab_app = st.tabs([
+    # ── Four Tabs ──────────────────────────────────────────────────────────
+    tab_pub, tab_kw, tab_app, tab_first_page = st.tabs([
         "🏛️ Publication Details",
         "🗂️ Custom Keywords & Categories",
         "🎨 Appearance",
+        "📄 First Page Configuration",
     ])
 
     # ════════════════════════════════════════════
@@ -301,7 +591,10 @@ def render_settings_page(
                             classifier = EventClassifier(new_km)
                             reclassified = []
                             for ev in st.session_state.events:
-                                reclassified.append(classifier.reclassify_with_new_keywords(ev))
+                                if ev.get("manual_override"):
+                                    reclassified.append(ev)
+                                else:
+                                    reclassified.append(classifier.reclassify_with_new_keywords(ev))
                             st.session_state.events = reclassified
                             st.success(
                                 f"✅ Custom configuration applied! "
@@ -321,7 +614,7 @@ def render_settings_page(
                 st.session_state.keyword_manager.reset_to_defaults()
                 classifier = EventClassifier(st.session_state.keyword_manager)
                 reclassified = [
-                    classifier.reclassify_with_new_keywords(ev)
+                    ev if ev.get("manual_override") else classifier.reclassify_with_new_keywords(ev)
                     for ev in st.session_state.events
                 ]
                 st.session_state.events = reclassified
@@ -396,3 +689,9 @@ def render_settings_page(
             st.session_state.report_settings["primary_color"] = new_primary
             st.session_state.report_settings["secondary_color"] = new_secondary
             st.success("✓ Colour settings saved. They will apply to the next generated PDF.")
+
+    # ════════════════════════════════════════════
+    # TAB 4 — First Page Configuration
+    # ════════════════════════════════════════════
+    with tab_first_page:
+        render_first_page_settings()

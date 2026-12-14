@@ -196,6 +196,7 @@ def render_review_page(
                             e["needs_review"] = False
                             e["confidence"] = 1.0
                             e["classification_source"] = "manual_drag"
+                            e["manual_override"] = True
                         break
 
             if category_order_map:
@@ -224,6 +225,132 @@ def render_review_page(
         for idx, ev in enumerate(filtered_events):
             with cols[idx % 2]:
                 _render_single_event_card(ev, idx, filtered_events, km)
+
+
+def render_classification_details_modal(event: Dict, km: Optional[KeywordManager] = None):
+    """
+    Render an expandable section showing detailed classification information for an event.
+    Validates: Requirements 4.1, 4.2, 4.3, 4.4, 4.5, 4.7
+    """
+    cat = event.get("category", "Other")
+    cat_color = km.get_color(cat) if km else "#1E3A8A"
+    conf = event.get("confidence", 0.0)
+    conf_pct = int(conf * 100)
+    conf_level = event.get("confidence_level", "LOW")
+    needs_review = event.get("needs_review", False)
+    category_scores = event.get("category_scores", {})
+    matched_keywords = event.get("matched_keywords", [])
+    suggested_categories = event.get("suggested_categories", [])
+
+    # Color coding for confidence badges
+    conf_bg = "#DEF7EC" if conf_level == "HIGH" else ("#FEF08A" if conf_level == "MEDIUM" else "#FEE2E2")
+    conf_fg = "#03543F" if conf_level == "HIGH" else ("#854D0E" if conf_level == "MEDIUM" else "#991B1B")
+
+    with st.expander("📊 Classification Details", expanded=False):
+        # Header: Assigned category with confidence badge
+        st.markdown(
+            f"""
+            <div style="margin-bottom: 16px;">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                    <span style="font-size: 1.1rem; font-weight: 700; color: {cat_color};">
+                        ● Assigned Category: <span style="text-transform: uppercase;">{html_escape(cat)}</span>
+                    </span>
+                    <span style="background: {conf_bg}; color: {conf_fg}; font-size: 0.85rem; font-weight: 700; padding: 4px 10px; border-radius: 6px;">
+                        {conf_pct}% ({conf_level})
+                    </span>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        # Needs review warning (if applicable)
+        if needs_review:
+            # Determine ambiguity explanation
+            if category_scores:
+                sorted_scores = sorted(category_scores.items(), key=lambda x: x[1], reverse=True)
+                if len(sorted_scores) >= 2:
+                    top_cat, top_score = sorted_scores[0]
+                    second_cat, second_score = sorted_scores[1]
+                    score_diff = top_score - second_score
+                    
+                    if score_diff <= 3:
+                        explanation = f"Close scores between {top_cat} ({top_score:.1f}) and {second_cat} ({second_score:.1f})"
+                    elif top_score < 4:
+                        explanation = f"Low confidence due to weak keyword matches (top score: {top_score:.1f})"
+                    else:
+                        explanation = "Classification requires manual review"
+                else:
+                    explanation = "No strong keyword matches found"
+            else:
+                explanation = "No category scores available"
+
+            st.warning(f"⚠️ **Needs Review**: {explanation}")
+
+            # Display suggested categories if available
+            if suggested_categories:
+                st.markdown(
+                    f"**Suggested Categories:** {', '.join([f'`{sc}`' for sc in suggested_categories])}"
+                )
+
+        st.markdown("---")
+
+        # Category Scores Table (ranked descending)
+        st.markdown("**Category Scores (All Categories):**")
+        if category_scores:
+            sorted_scores = sorted(category_scores.items(), key=lambda x: x[1], reverse=True)
+            
+            # Create a visual bar chart for scores
+            for cat_name, score in sorted_scores:
+                cat_col = km.get_color(cat_name) if cat_name in km.colors else "#64748B"
+                # Normalize bar width (max 100%)
+                max_score = sorted_scores[0][1] if sorted_scores else 1.0
+                bar_width = int((score / max_score) * 100) if max_score > 0 else 0
+                
+                st.markdown(
+                    f"""
+                    <div style="margin-bottom: 8px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 2px;">
+                            <span style="font-weight: 600; color: {cat_col};">{html_escape(cat_name)}</span>
+                            <span style="font-weight: 700; color: #334155;">{score:.2f}</span>
+                        </div>
+                        <div style="background: #E2E8F0; border-radius: 4px; height: 8px; overflow: hidden;">
+                            <div style="background: {cat_col}; height: 100%; width: {bar_width}%;"></div>
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+        else:
+            st.info("No category scores available for this event.")
+
+        st.markdown("---")
+
+        # Matched Keywords with weights
+        st.markdown("**Matched Keywords:**")
+        if matched_keywords:
+            # Display keywords as tags/chips
+            keyword_tags = []
+            for kw in matched_keywords:
+                # Try to get weight from keyword manager
+                weight = None
+                for cat_name in km.get_categories():
+                    kw_dict = km.get_keywords(cat_name)
+                    if kw in kw_dict:
+                        weight = kw_dict[kw]
+                        break
+                
+                if weight:
+                    keyword_tags.append(f'<span style="background: #E0E7FF; color: #3730A3; padding: 4px 8px; border-radius: 4px; margin-right: 6px; margin-bottom: 6px; display: inline-block; font-size: 0.85rem;"><b>{html_escape(kw)}</b> (weight: {weight})</span>')
+                else:
+                    keyword_tags.append(f'<span style="background: #E0E7FF; color: #3730A3; padding: 4px 8px; border-radius: 4px; margin-right: 6px; margin-bottom: 6px; display: inline-block; font-size: 0.85rem;"><b>{html_escape(kw)}</b></span>')
+            
+            st.markdown(
+                f'<div style="line-height: 2.2;">{"".join(keyword_tags)}</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.info("No keywords matched for this event.")
 
 
 def _render_single_event_card(ev: Dict, idx: int, filtered_events: List[Dict], km: KeywordManager):
@@ -287,6 +414,9 @@ def _render_single_event_card(ev: Dict, idx: int, filtered_events: List[Dict], k
         if len(desc_preview) > 160:
             desc_preview = desc_preview[:160] + "..."
         st.markdown(f"*{desc_preview}*")
+
+        # Classification Details Section
+        render_classification_details_modal(ev, km)
 
         # Quick action toolbar
         btn_col1, btn_col2, btn_col3, btn_col4, btn_col5 = st.columns([1.5, 1.5, 1, 1, 1.2])
@@ -370,6 +500,35 @@ def _render_edit_modal(events: List[Dict], km: KeywordManager, session_temp_dir:
         return
 
     st.markdown("### ✏️ Edit Event Details")
+    
+    # Check if we just reclassified and show results
+    if st.session_state.get("show_reclassify_results"):
+        st.success("✅ Event reclassified successfully!")
+        
+        # Display classification results
+        with st.expander("🔍 Classification Results", expanded=True):
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.metric("Category", ev.get("category", "Other"))
+            with col2:
+                confidence_pct = ev.get("confidence", 0.0) * 100
+                st.metric("Confidence", f"{confidence_pct:.0f}%")
+            with col3:
+                conf_level = ev.get("confidence_level", "LOW")
+                badge_color = {"HIGH": "🟢", "MEDIUM": "🟡", "LOW": "🔴"}.get(conf_level, "⚪")
+                st.metric("Level", f"{badge_color} {conf_level}")
+            
+            if ev.get("needs_review", False):
+                st.warning("⚠️ This classification needs review due to ambiguity.")
+                if ev.get("suggested_categories"):
+                    st.info(f"💡 Suggested categories: {', '.join(ev.get('suggested_categories', []))}")
+            
+            if ev.get("matched_keywords"):
+                st.markdown(f"**Matched Keywords:** {', '.join(ev.get('matched_keywords', []))}")
+        
+        # Clear the flag
+        st.session_state.show_reclassify_results = False
+    
     with st.form("edit_event_form", clear_on_submit=False):
         c1, c2 = st.columns([3, 2])
         with c1:
@@ -417,10 +576,12 @@ def _render_edit_modal(events: List[Dict], km: KeywordManager, session_temp_dir:
             key="edit_photo_upload",
         )
 
-        sub_col1, sub_col2 = st.columns([1, 1])
+        sub_col1, sub_col2, sub_col3 = st.columns([1, 1, 1])
         with sub_col1:
             save_clicked = st.form_submit_button("💾 Save Changes", type="primary", use_container_width=True)
         with sub_col2:
+            reclassify_clicked = st.form_submit_button("🔄 Reclassify", use_container_width=True)
+        with sub_col3:
             cancel_clicked = st.form_submit_button("Cancel", use_container_width=True)
 
         if save_clicked:
@@ -467,6 +628,33 @@ def _render_edit_modal(events: List[Dict], km: KeywordManager, session_temp_dir:
             st.session_state.active_modal = None
             st.session_state.edit_target_id = None
             st.success("Event details updated successfully!")
+            st.rerun()
+
+        if reclassify_clicked:
+            # Validate that required fields are present
+            if not name_val.strip():
+                st.error("Event Name cannot be empty.")
+                return
+            
+            # Update the event data with current form values (but don't save category manually)
+            ev["event_name"] = name_val.strip()
+            ev["description"] = desc_val.strip()
+            ev["date"] = date_val.strip()
+            ev["time"] = time_val.strip()
+            ev["venue"] = venue_val.strip()
+            ev["organizer"] = org_val.strip()
+            ev["department"] = dept_val.strip()
+            ev["club"] = club_val.strip()
+            ev["participants"] = part_val.strip()
+            ev["team_size"] = team_val.strip()
+            
+            # Re-run classification on the updated event data
+            from modules.classifier import EventClassifier
+            classifier = EventClassifier(km)
+            classifier.classify_event(ev)
+            
+            # Set flag to show classification results
+            st.session_state.show_reclassify_results = True
             st.rerun()
 
         if cancel_clicked:

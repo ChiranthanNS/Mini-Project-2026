@@ -15,6 +15,7 @@ from modules.event_extractor import EventExtractor
 from modules.classifier import EventClassifier
 from modules.ai_fallback import AIFallbackClassifier
 from modules.keyword_manager import KeywordManager
+from modules.duplicate_detector import DuplicateDetector
 
 
 def execute_processing_pipeline(
@@ -129,6 +130,29 @@ def execute_processing_pipeline(
     for ev in extracted_events:
         c_ev = classifier.classify_event(ev)
         classified_events.append(c_ev)
+
+    # Deduplicate identical/near-duplicate events so the same event never appears twice
+    if len(classified_events) > 1:
+        dup_pairs = DuplicateDetector.find_duplicate_pairs(classified_events)
+        ev_by_id = {e["id"]: e for e in classified_events}
+        removed_ids = set()
+        for pair in dup_pairs:
+            if pair.get("similarity", 0) >= 85:
+                id_a, id_b = pair["event_a_id"], pair["event_b_id"]
+                if id_a in removed_ids or id_b in removed_ids:
+                    continue
+                ev_a, ev_b = ev_by_id.get(id_a), ev_by_id.get(id_b)
+                if not ev_a or not ev_b:
+                    continue
+                score_a = len(ev_a.get("description", "")) + len(ev_a.get("images", [])) * 200
+                score_b = len(ev_b.get("description", "")) + len(ev_b.get("images", [])) * 200
+                keep, drop = (ev_a, ev_b) if score_a >= score_b else (ev_b, ev_a)
+                for img in drop.get("images", []):
+                    if img not in keep.get("images", []):
+                        keep.setdefault("images", []).append(img)
+                removed_ids.add(drop["id"])
+        if removed_ids:
+            classified_events = [e for e in classified_events if e["id"] not in removed_ids]
 
     # 9. Optional AI Fallback
     progress_bar.progress(0.92)

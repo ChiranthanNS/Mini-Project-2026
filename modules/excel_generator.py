@@ -234,13 +234,17 @@ class ExcelReportGenerator:
         # ----------------------------------------------------------------
         # Sheets 3+: Per-category sheets
         # ----------------------------------------------------------------
+        import re as _re
         for cat in active_cats:
             cat_events = [e for e in events if e.get("category") == cat]
             if not cat_events:
                 continue
 
-            # Worksheet names max 31 chars in Excel
-            sheet_name = cat[:28] + "..." if len(cat) > 31 else cat
+            # Worksheet names max 31 chars in Excel and cannot contain \ / ? * [ ] :
+            safe_cat = _re.sub(r'[\\/?*\[\]:]', '-', cat).strip()
+            sheet_name = safe_cat[:28] + "..." if len(safe_cat) > 31 else safe_cat
+            if sheet_name in wb.sheetnames:
+                sheet_name = f"{sheet_name[:27]}_{len(wb.sheetnames)}"
             ws_cat = wb.create_sheet(sheet_name)
 
             cat_color_hex = (color_map or {}).get(cat, "#1E3A8A").lstrip("#")
@@ -293,5 +297,7 @@ class ExcelReportGenerator:
             _auto_width(ws_cat)
             ws_cat.column_dimensions["H"].width = 40  # description column wider
 
+        # Default active sheet is the 1st sheet ("Summary")
+        wb.active = 0
         wb.save(str(self.output_path))
         return self.output_path

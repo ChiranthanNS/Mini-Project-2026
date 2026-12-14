@@ -98,6 +98,16 @@ def init_session_state():
             if (ASSETS_DIR / "default_logo.png").exists()
             else None,
         },
+        "first_page_config": {
+            "institution_name": DEFAULT_REPORT_SETTINGS.get("institution_name", "VIDYAVARDHAKA COLLEGE OF ENGINEERING").upper(),
+            "department_name": DEFAULT_REPORT_SETTINGS.get("department_name", "Department of Computer Science & Engineering"),
+            "report_title": DEFAULT_REPORT_SETTINGS.get("report_title", "Department Event Newsletter"),
+            "volume_issue": DEFAULT_REPORT_SETTINGS.get("volume_issue", "Volume 3, Issue 2"),
+            "reporting_period": DEFAULT_REPORT_SETTINGS.get("reporting_period", "June 2026 – September 2026"),
+            "logo_path": str(ASSETS_DIR / "default_logo.png")
+            if (ASSETS_DIR / "default_logo.png").exists()
+            else None,
+        },
         "gemini_api_key": os.getenv("GEMINI_API_KEY", ""),
         "generated_pdf_path": None,
         "generated_docx_path": None,
@@ -366,6 +376,11 @@ def main():
         def on_generate_pdf(report_settings: dict):
             temp_dir = st.session_state.session_temp_dir
             color_map = st.session_state.keyword_manager.colors
+            fp_cfg = st.session_state.get("first_page_config", {})
+            merged_settings = dict(report_settings)
+            for k in ("institution_name", "department_name", "report_title", "volume_issue", "reporting_period", "logo_path"):
+                if fp_cfg.get(k):
+                    merged_settings[k] = fp_cfg[k]
 
             # ── Generate PDF
             pdf_out = temp_dir / "Event_Newsletter.pdf"
@@ -374,7 +389,7 @@ def main():
                 pdf_gen.generate_pdf(
                     events=st.session_state.events,
                     categories=st.session_state.keyword_manager.get_categories(),
-                    report_settings=report_settings,
+                    report_settings=merged_settings,
                     temp_dir=temp_dir,
                     color_map=color_map,
                 )
@@ -387,7 +402,7 @@ def main():
                     docx_gen.generate_docx(
                         events=st.session_state.events,
                         categories=st.session_state.keyword_manager.get_categories(),
-                        report_settings=report_settings,
+                        report_settings=merged_settings,
                         color_map=color_map,
                     )
                 except Exception as e:
@@ -402,7 +417,7 @@ def main():
                     xl_gen.generate_excel(
                         events=st.session_state.events,
                         categories=st.session_state.keyword_manager.get_categories(),
-                        report_settings=report_settings,
+                        report_settings=merged_settings,
                         color_map=color_map,
                     )
                 except Exception as e:

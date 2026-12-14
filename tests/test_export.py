@@ -165,7 +165,7 @@ class TestExcelGenerator(unittest.TestCase):
         )
         wb = openpyxl.load_workbook(str(out_path))
         ws = wb["Full Event List"]
-        all_values = [str(cell.value) for row in ws.iter_rows(values_only=True) for cell in row if cell is not None]
+        all_values = [str(cell) for row in ws.iter_rows(values_only=True) for cell in row if cell is not None]
         for i in range(1, 5):
             self.assertIn(f"Test Event {i}", " ".join(all_values))
 
@@ -247,7 +247,7 @@ class TestAllFormatsContainEventName(unittest.TestCase):
         wb = openpyxl.load_workbook(str(xlsx_path))
         ws = wb["Full Event List"]
         all_values = " ".join(
-            str(cell.value) for row in ws.iter_rows(values_only=True)
+            str(cell) for row in ws.iter_rows(values_only=True)
             for cell in row if cell is not None
         )
         self.assertIn(TARGET, all_values, "Event name not found in Excel")

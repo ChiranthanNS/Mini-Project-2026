@@ -337,6 +337,11 @@ class EventExtractor:
         if extracted.get("objectives") and extracted["objectives"] not in extracted["description"]:
             extracted["description"] += f"\n\nObjectives: {extracted['objectives']}"
 
+        if segment.get("section_header"):
+            extracted["category_hint"] = segment["section_header"]
+        if raw_text and raw_text not in extracted["description"]:
+            extracted["raw_text"] = raw_text
+
         return extracted
 
     @classmethod
